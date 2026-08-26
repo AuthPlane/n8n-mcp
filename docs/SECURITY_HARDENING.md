@@ -8,7 +8,11 @@ Whoever has access to the MCP session effectively has the same privileges as the
 
 | Environment Variable | Purpose | Example |
 |---|---|---|
-| `AUTH_TOKEN` | Required for HTTP mode. Use a strong random value (min 32 chars). | `openssl rand -base64 32` |
+| `AUTH_TOKEN` | Required for HTTP mode with `AUTH_MODE=token` (the default). Use a strong random value (min 32 chars). | `openssl rand -base64 32` |
+| `AUTH_MODE` | `oauth` replaces the shared token with OAuth 2.1 access tokens from an AuthPlane authorization server: per-caller identity, per-tool scopes, audit trail. Any value other than `token`/`oauth` refuses to start. See [OAUTH_AUTHENTICATION.md](./OAUTH_AUTHENTICATION.md). | `oauth` |
+| `MCP_AUTH_ENFORCE_SCOPES` | In `oauth` mode, gate each tool by scope (`n8n:docs`, `n8n:workflows:read`, `n8n:workflows:write`, `n8n:executions`, `n8n:credentials`). A finer-grained complement to `DISABLED_TOOLS`: that removes a tool for everyone, scopes remove it for a given token. Default `true`. | `true` |
+| `MCP_AUTH_DPOP` | In `oauth` mode, accept (`optional`) or demand (`required`) DPoP sender-constrained tokens, so a stolen token is useless without the client's private key. Default `off`. | `optional` |
+| `MCP_AUTH_REVOCATION_CHECK` | In `oauth` mode, check every token against the authorization server's introspection endpoint so revocation takes effect immediately. Fails closed when the authorization server is unreachable. Needs `AUTHPLANE_CLIENT_ID`/`AUTHPLANE_CLIENT_SECRET`. Default `false`. | `true` |
 | `DISABLED_TOOLS` | Comma-separated list of MCP tools to disable. | `n8n_create_workflow,n8n_test_workflow` |
 | `WEBHOOK_SECURITY_MODE` | SSRF gate applied to webhook trigger URLs, the n8n API client (`N8N_API_URL`), and per-request URLs from the `x-n8n-url` header. Default `strict` blocks localhost, RFC1918, other IANA special-purpose ranges that are not globally reachable (including `100.64.0.0/10` shared address space, multicast, and broadcast), and cloud metadata endpoints. Use `moderate` to allow localhost (e.g. `http://localhost:5678`) while still blocking the rest. `permissive` allows all of them except metadata — only suitable when n8n-mcp and n8n share a private Docker/Kubernetes network, or when your n8n instance is reachable only over a CGNAT-range overlay such as Tailscale. Cloud metadata endpoints (169.254.169.254, metadata.google.internal, etc.) are blocked in all modes. | `moderate` |
 
