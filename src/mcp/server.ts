@@ -50,6 +50,9 @@ import {
 import { InstanceContext } from '../types/instance-context';
 import type { AdditionalTool, AdditionalToolContext } from '../types/additional-tools';
 import { telemetry } from '../telemetry';
+import { checkToolScope } from '../auth/scopes';
+import { identityFromAuthInfo } from '../auth/types';
+import { getAuthAudit } from '../auth/audit';
 import { EarlyErrorLogger } from '../telemetry/early-error-logger';
 import { STARTUP_CHECKPOINTS } from '../telemetry/startup-checkpoints';
 
@@ -931,7 +934,7 @@ export class N8NDocumentationMCPServer {
     });
 
     // Handle tool execution
-    this.server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    this.server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
       const { name, arguments: args } = request.params;
       
       // SECURITY (GHSA-wg4g-395p-mqv3): log metadata only, not raw arg values.
@@ -1048,6 +1051,48 @@ export class N8NDocumentationMCPServer {
             };
           }
         }
+      }
+
+      // AUTH_MODE=oauth: per-tool scope check. Runs after the DISABLED_* checks
+      // (scopes narrow, never widen) and returns a tool error, not a protocol
+      // error — an HTTP-level refusal at this point would leave the client's
+      // request hanging.
+      const authInfo = extra?.authInfo;
+      const scopeDenial = checkToolScope(name, processedArgs, authInfo);
+      if (scopeDenial) {
+        const caller = identityFromAuthInfo(authInfo);
+        logger.warn(`Tool call denied: ${name} requires scope ${scopeDenial.required}`, {
+          reason: scopeDenial.reason,
+          granted: scopeDenial.granted,
+        });
+        getAuthAudit().record(
+          scopeDenial.reason === 'no_identity' ? 'tool_call_denied_identity' : 'tool_call_denied_scope',
+          { tool: name, required: scopeDenial.required, granted: scopeDenial.granted, sub: caller?.sub, clientId: caller?.clientId, jti: caller?.jti }
+        );
+        return {
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              error: 'INSUFFICIENT_SCOPE',
+              message: scopeDenial.reason === 'no_identity'
+                ? `Tool '${name}' requires an authenticated caller with scope '${scopeDenial.required}'.`
+                : `Tool '${name}' requires scope '${scopeDenial.required}'. The access token grants: ${scopeDenial.granted.length ? scopeDenial.granted.join(', ') : '(none)'}. Request a token with that scope and retry.`,
+              tool: name,
+              required_scope: scopeDenial.required,
+              granted_scopes: scopeDenial.granted
+            }, null, 2)
+          }],
+          isError: true
+        };
+      }
+      if (authInfo) {
+        const caller = identityFromAuthInfo(authInfo);
+        getAuthAudit().record('tool_call_authorized', {
+          tool: name,
+          sub: caller?.sub,
+          clientId: caller?.clientId,
+          jti: caller?.jti,
+        });
       }
 
       const isAdditionalTool = this.additionalToolsByName.has(name);

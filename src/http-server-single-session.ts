@@ -29,6 +29,12 @@ import { InstanceContext, validateInstanceContext } from './types/instance-conte
 import { SessionState } from './types/session-state';
 import type { AdditionalTool } from './types/additional-tools';
 import { closeSharedDatabase } from './database/shared-database';
+import type { AuthInfo } from '@modelcontextprotocol/sdk/server/auth/types.js';
+import { parseAuthMode, loadOAuthSettings, type AuthMode, type OAuthSettings } from './auth/config';
+import { toAuthInfo, type Identity, type TokenVerifier } from './auth/types';
+import { SessionBinding } from './auth/session-binding';
+import { configureAuthAudit, getAuthAudit } from './auth/audit';
+import { configureScopeEnforcement } from './auth/scopes';
 
 dotenv.config();
 
@@ -168,6 +174,11 @@ export class SingleSessionHTTPServer {
   private authToken: string | null = null;
   private cleanupTimer: NodeJS.Timeout | null = null;
   private additionalTools?: AdditionalTool[];
+  // AUTH_MODE=oauth state. All null/unused in token mode.
+  private authMode: AuthMode = 'token';
+  private oauthSettings: OAuthSettings | null = null;
+  private verifier: TokenVerifier | null = null;
+  private sessionBinding = new SessionBinding(MAX_SESSIONS * 2);
 
   constructor(options?: SingleSessionHTTPServerOptions) {
     this.additionalTools = options?.additionalTools;
@@ -250,6 +261,7 @@ export class SingleSessionHTTPServer {
       delete this.servers[sessionId];
       delete this.sessionMetadata[sessionId];
       delete this.sessionContexts[sessionId];
+      this.sessionBinding.release(sessionId);
 
       // Close server first (may have references to transport)
       // This fixes memory leak where server resources weren't freed (issue #471)
@@ -458,7 +470,11 @@ export class SingleSessionHTTPServer {
    * Returns true if authentication succeeds, false if it fails
    * (and the response has already been sent with a 401 status).
    */
-  private authenticateRequest(req: express.Request, res: express.Response): boolean {
+  private async authenticateRequest(req: express.Request, res: express.Response): Promise<boolean> {
+    if (this.authMode === 'oauth') {
+      return this.authenticateOAuthRequest(req, res);
+    }
+
     const authHeader = req.headers.authorization;
 
     if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -496,6 +512,138 @@ export class SingleSessionHTTPServer {
     }
 
     return true;
+  }
+
+  /**
+   * AUTH_MODE=oauth: verify the access token with the configured verifier.
+   * Same 401 body as token mode; the WWW-Authenticate challenge additionally
+   * carries `resource_metadata` so clients can discover the authorization
+   * server (RFC 9728). On success the identity is attached as `req.auth`,
+   * which the MCP SDK transports forward to tool handlers as `extra.authInfo`.
+   */
+  private async authenticateOAuthRequest(req: express.Request, res: express.Response): Promise<boolean> {
+    const verifier = this.verifier;
+    if (!verifier) {
+      // start() has not finished discovery yet.
+      res.status(503).json({
+        jsonrpc: '2.0',
+        error: { code: -32001, message: 'Authentication not ready' },
+        id: null
+      });
+      return false;
+    }
+
+    const rawAuth = req.headers.authorization;
+    const result = await verifier.verify({
+      method: req.method,
+      pathAndQuery: req.originalUrl || req.url || '/',
+      authorization: Array.isArray(rawAuth) ? undefined : rawAuth,
+      dpop: req.headers.dpop as string | string[] | undefined,
+    });
+
+    if (!result.ok) {
+      logger.warn('Authentication failed', {
+        ip: req.ip,
+        userAgent: req.get('user-agent'),
+        reason: result.reason,
+        detail: result.detail
+      });
+      getAuthAudit().record('auth_failed', {
+        reason: result.reason,
+        detail: result.detail,
+        method: req.method,
+        path: req.path,
+        ip: req.ip,
+      });
+      res.setHeader('WWW-Authenticate', result.challenge);
+      res.status(result.status).json({
+        jsonrpc: '2.0',
+        error: {
+          code: -32001,
+          message: result.status === 503 ? 'Authorization server unavailable' : 'Unauthorized'
+        },
+        id: null
+      });
+      return false;
+    }
+
+    (req as express.Request & { auth?: AuthInfo }).auth = toAuthInfo(result.identity, result.token);
+    res.locals.identity = result.identity;
+    getAuthAudit().record('authenticated', {
+      sub: result.identity.sub,
+      clientId: result.identity.clientId,
+      jti: result.identity.jti,
+      scheme: result.identity.scheme,
+      method: req.method,
+      path: req.path,
+      ip: req.ip,
+    });
+    return true;
+  }
+
+  /** Identity attached by authenticateOAuthRequest, if any. */
+  private identityOf(req: express.Request): Identity | undefined {
+    const auth = (req as express.Request & { auth?: AuthInfo }).auth;
+    if (!auth) return undefined;
+    const extra = auth.extra ?? {};
+    return {
+      sub: typeof extra.sub === 'string' ? extra.sub : '',
+      clientId: auth.clientId,
+      scopes: auth.scopes ?? [],
+      jti: typeof extra.jti === 'string' ? extra.jti : '',
+      issuer: typeof extra.iss === 'string' ? extra.iss : '',
+      expiresAt: auth.expiresAt ?? 0,
+      scheme: extra.scheme === 'DPoP' ? 'DPoP' : 'Bearer',
+    };
+  }
+
+  private get sessionBindingEnabled(): boolean {
+    return this.authMode === 'oauth' && this.oauthSettings?.bindSession === true;
+  }
+
+  /** Record that `sessionId` belongs to the caller of `req`. No-op outside oauth mode. */
+  private bindSessionToCaller(sessionId: string, req: express.Request | undefined): void {
+    if (!this.sessionBindingEnabled || !req) return;
+    const identity = this.identityOf(req);
+    if (!identity) return;
+    this.sessionBinding.bind(sessionId, identity.sub);
+    getAuthAudit().record('session_bound', { sessionId, sub: identity.sub, jti: identity.jti });
+  }
+
+  /**
+   * Reject a request whose token subject differs from the one that opened the
+   * session. Returns false after answering the request when that happens.
+   * An unbound session (evicted from the table) is re-bound to the caller.
+   */
+  private checkSessionBinding(sessionId: string, req: express.Request, res: express.Response): boolean {
+    if (!this.sessionBindingEnabled) return true;
+    const identity = this.identityOf(req);
+    if (!identity) return true;
+
+    const check = this.sessionBinding.check(sessionId, identity.sub);
+    if (check === 'unbound') {
+      this.sessionBinding.bind(sessionId, identity.sub);
+      return true;
+    }
+    if (check === 'ok') return true;
+
+    logger.warn('Session binding mismatch: token subject differs from session owner', {
+      sessionId,
+      ip: req.ip,
+    });
+    getAuthAudit().record('session_mismatch', { sessionId, sub: identity.sub, jti: identity.jti, ip: req.ip });
+    res.setHeader(
+      'WWW-Authenticate',
+      buildBearerChallenge('invalid_token', this.oauthSettings?.realm, {
+        resourceMetadata: this.verifier?.protectedResourceMetadataUrl
+      })
+    );
+    res.status(401).json({
+      jsonrpc: '2.0',
+      error: { code: -32001, message: 'Unauthorized' },
+      id: req.body?.id ?? null
+    });
+    return false;
   }
 
   /**
@@ -602,6 +750,15 @@ export class SingleSessionHTTPServer {
    * Validate required environment variables
    */
   private validateEnvironment(): void {
+    // AUTH_MODE: "token" (default, shared secret) or "oauth" (OAuth 2.1
+    // resource server). Anything else throws — never a silent fallback.
+    this.authMode = parseAuthMode();
+    if (this.authMode === 'oauth') {
+      this.validateOAuthEnvironment();
+      return;
+    }
+    configureScopeEnforcement(false);
+
     // Load auth token from env var or file
     this.authToken = this.loadAuthToken();
     
@@ -644,7 +801,45 @@ export class SingleSessionHTTPServer {
       }
     }
   }
-  
+
+  /**
+   * AUTH_MODE=oauth: validate the OAuth settings instead of AUTH_TOKEN.
+   * Throws AuthConfigError naming the offending variable.
+   */
+  private validateOAuthEnvironment(): void {
+    if (process.env.AUTH_TOKEN || process.env.AUTH_TOKEN_FILE) {
+      logger.warn('AUTH_MODE=oauth: AUTH_TOKEN / AUTH_TOKEN_FILE are ignored. Remove them to silence this warning.');
+    }
+    this.authToken = null;
+    this.oauthSettings = loadOAuthSettings();
+    configureScopeEnforcement(this.oauthSettings.enforceScopes);
+    for (const warning of this.oauthSettings.warnings) {
+      logger.warn(warning);
+    }
+    configureAuthAudit({ enabled: this.oauthSettings.audit, file: this.oauthSettings.auditFile });
+    logger.info('AUTH_MODE=oauth configured', {
+      issuer: this.oauthSettings.issuer,
+      resource: this.oauthSettings.resource,
+      scopes: this.oauthSettings.scopes,
+      dpop: this.oauthSettings.dpop,
+      revocationCheck: this.oauthSettings.revocationCheck,
+      bindSession: this.oauthSettings.bindSession,
+      enforceScopes: this.oauthSettings.enforceScopes,
+    });
+  }
+
+  /**
+   * AUTH_MODE=oauth: discover the authorization server and build the verifier.
+   * Loaded lazily so token mode never imports the AuthPlane SDK.
+   */
+  private async initializeOAuth(): Promise<void> {
+    if (!this.oauthSettings) {
+      throw new Error('OAuth settings not loaded');
+    }
+    const { createAuthplaneVerifier } = await import('./auth/authplane');
+    this.verifier = await createAuthplaneVerifier(this.oauthSettings);
+  }
+
 
   /**
    * Handle incoming MCP request using proper SDK pattern
@@ -804,18 +999,19 @@ export class SingleSessionHTTPServer {
             keepAliveMs: STREAMABLE_HTTP_KEEP_ALIVE_MS,
             onsessioninitialized: (initializedSessionId: string) => {
               // Store both transport and server by session ID when session is initialized
-              logger.info('handleRequest: Session initialized, storing transport and server', { 
-                sessionId: initializedSessionId 
+              logger.info('handleRequest: Session initialized, storing transport and server', {
+                sessionId: initializedSessionId
               });
               this.transports[initializedSessionId] = transport;
               this.servers[initializedSessionId] = server;
-              
+
               // Store session metadata and context
               this.sessionMetadata[initializedSessionId] = {
                 lastAccess: new Date(),
                 createdAt: new Date()
               };
               this.sessionContexts[initializedSessionId] = instanceContext;
+              this.bindSessionToCaller(initializedSessionId, req);
             }
           });
           
@@ -890,6 +1086,11 @@ export class SingleSessionHTTPServer {
               error: { code: -32000, message: 'Session not found or expired' },
               id: req.body?.id ?? null,
             });
+            return;
+          }
+
+          // AUTH_MODE=oauth: the session must be used by the subject that opened it.
+          if (!this.checkSessionBinding(sessionId, req, res)) {
             return;
           }
 
@@ -997,7 +1198,7 @@ export class SingleSessionHTTPServer {
    * Create a new SSE session and store it in the shared transports map.
    * Following SDK pattern: SSE uses /messages endpoint, separate from /mcp.
    */
-  private async createSSESession(res: express.Response): Promise<void> {
+  private async createSSESession(res: express.Response, req?: express.Request): Promise<void> {
     if (!this.canCreateSession()) {
       logger.warn('SSE session creation rejected: session limit reached', {
         currentSessions: this.getActiveSessionCount(),
@@ -1023,6 +1224,7 @@ export class SingleSessionHTTPServer {
       lastAccess: new Date(),
       createdAt: new Date()
     };
+    this.bindSessionToCaller(sessionId, req);
 
     // Clean up on SSE disconnect
     res.on('close', () => {
@@ -1054,8 +1256,14 @@ export class SingleSessionHTTPServer {
    * Start the HTTP server
    */
   async start(): Promise<void> {
+    if (this.authMode === 'oauth') {
+      // Discovery and key priming happen before any route is registered, so a
+      // misconfigured or unreachable authorization server fails startup.
+      await this.initializeOAuth();
+    }
+
     const app = express();
-    
+
     // Create JSON parser middleware for endpoints that need it
     const jsonParser = express.json({ limit: '10mb' });
     
@@ -1083,8 +1291,15 @@ export class SingleSessionHTTPServer {
       const allowedOrigin = process.env.CORS_ORIGIN || '*';
       res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
       res.setHeader('Access-Control-Allow-Methods', 'POST, GET, DELETE, OPTIONS');
-      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id');
-      res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+      if (this.authMode === 'oauth') {
+        // DPoP proofs travel in their own header; browser clients need to
+        // read WWW-Authenticate to discover the authorization server.
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id, DPoP');
+        res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id, WWW-Authenticate');
+      } else {
+        res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept, Mcp-Session-Id');
+        res.setHeader('Access-Control-Expose-Headers', 'Mcp-Session-Id');
+      }
       res.setHeader('Access-Control-Max-Age', '86400');
       
       if (req.method === 'OPTIONS') {
@@ -1170,14 +1385,42 @@ export class SingleSessionHTTPServer {
             description: 'MCP endpoint - GET for info, POST for JSON-RPC'
           }
         },
-        authentication: {
-          type: 'Bearer Token',
-          header: 'Authorization: Bearer <token>',
-          required_for: ['POST /mcp', 'GET /mcp', 'DELETE /mcp', 'GET /sse', 'POST /messages']
-        },
+        authentication: this.authMode === 'oauth'
+          ? {
+              type: 'OAuth 2.1',
+              header: 'Authorization: Bearer <access token>',
+              resource: this.verifier?.resource,
+              resource_metadata: this.verifier?.protectedResourceMetadataUrl,
+              authorization_servers: this.oauthSettings ? [this.oauthSettings.issuer] : [],
+              scopes_supported: this.oauthSettings?.scopes ?? [],
+              dpop: this.oauthSettings?.dpop ?? 'off',
+              required_for: ['POST /mcp', 'GET /mcp', 'DELETE /mcp', 'GET /sse', 'POST /messages']
+            }
+          : {
+              type: 'Bearer Token',
+              header: 'Authorization: Bearer <token>',
+              required_for: ['POST /mcp', 'GET /mcp', 'DELETE /mcp', 'GET /sse', 'POST /messages']
+            },
         documentation: 'https://github.com/czlonkowski/n8n-mcp'
       });
     });
+
+    // AUTH_MODE=oauth: RFC 9728 Protected Resource Metadata. Public by design —
+    // it tells clients where to authenticate. Served at the path derived from
+    // the resource URI (e.g. /.well-known/oauth-protected-resource/mcp) and,
+    // when that differs, also at the root well-known path that clients probe
+    // when no challenge has been seen yet.
+    if (this.authMode === 'oauth' && this.verifier) {
+      const verifier = this.verifier;
+      const prmHandler = (_req: express.Request, res: express.Response) => {
+        res.setHeader('Cache-Control', 'public, max-age=300');
+        res.json(verifier.protectedResourceMetadata());
+      };
+      app.get(verifier.protectedResourceMetadataPath, prmHandler);
+      if (verifier.protectedResourceMetadataPath !== '/.well-known/oauth-protected-resource') {
+        app.get('/.well-known/oauth-protected-resource', prmHandler);
+      }
+    }
 
     // Health check endpoint (no body parsing needed for GET)
     // Intentionally minimal: used by Docker HEALTHCHECK and CI without credentials.
@@ -1198,12 +1441,16 @@ export class SingleSessionHTTPServer {
     // off to an existing transport; an unauth caller with a leaked session ID
     // could interact with another client's stream.
     app.get('/mcp', authLimiter, async (req, res) => {
-      if (!this.authenticateRequest(req, res)) return;
+      if (!(await this.authenticateRequest(req, res))) return;
 
       // Handle StreamableHTTP transport requests with new pattern
       const sessionId = req.headers['mcp-session-id'] as string | undefined;
       const existingTransport = sessionId ? this.transports[sessionId] : undefined;
       if (existingTransport && existingTransport instanceof StreamableHTTPServerTransport) {
+        // AUTH_MODE=oauth: this hands the caller the session's server-to-client
+        // stream, so the token subject must be the one that opened it.
+        if (!this.checkSessionBinding(sessionId!, req, res)) return;
+
         // Let the StreamableHTTPServerTransport handle the GET request
         try {
           await existingTransport.handleRequest(req, res, undefined);
@@ -1304,7 +1551,7 @@ export class SingleSessionHTTPServer {
     // Clients should migrate to StreamableHTTP (POST /mcp). This endpoint will be
     // removed in a future major release.
     app.get('/sse', authLimiter, async (req: express.Request, res: express.Response): Promise<void> => {
-      if (!this.authenticateRequest(req, res)) return;
+      if (!(await this.authenticateRequest(req, res))) return;
 
       logger.warn('SSE transport is deprecated and will be removed in a future release. Migrate to StreamableHTTP (POST /mcp).', {
         ip: req.ip,
@@ -1312,7 +1559,7 @@ export class SingleSessionHTTPServer {
       });
 
       try {
-        await this.createSSESession(res);
+        await this.createSSESession(res, req);
       } catch (error) {
         logger.error('Failed to create SSE session:', error);
         if (!res.headersSent) {
@@ -1327,7 +1574,7 @@ export class SingleSessionHTTPServer {
 
     // SSE message delivery endpoint (receives JSON-RPC messages from SSE clients)
     app.post('/messages', authLimiter, jsonParser, async (req: express.Request, res: express.Response): Promise<void> => {
-      if (!this.authenticateRequest(req, res)) return;
+      if (!(await this.authenticateRequest(req, res))) return;
 
       // SSE uses ?sessionId query param (not mcp-session-id header)
       const sessionId = req.query.sessionId as string | undefined;
@@ -1352,6 +1599,9 @@ export class SingleSessionHTTPServer {
         return;
       }
 
+      // AUTH_MODE=oauth: the SSE session must be used by the subject that opened it.
+      if (!this.checkSessionBinding(sessionId, req, res)) return;
+
       // Update session access time
       this.updateSessionAccess(sessionId);
 
@@ -1372,7 +1622,7 @@ export class SingleSessionHTTPServer {
     // Session termination endpoint — must require authentication, otherwise any
     // unauthenticated client can terminate arbitrary MCP sessions (GHSA-75hx-xj24-mqrw).
     app.delete('/mcp', authLimiter, async (req: express.Request, res: express.Response): Promise<void> => {
-      if (!this.authenticateRequest(req, res)) return;
+      if (!(await this.authenticateRequest(req, res))) return;
 
       const mcpSessionId = req.headers['mcp-session-id'] as string;
       
@@ -1403,6 +1653,9 @@ export class SingleSessionHTTPServer {
       
       // Check if session exists in new transport map
       if (this.transports[mcpSessionId]) {
+        // AUTH_MODE=oauth: only the subject that opened the session may end it.
+        if (!this.checkSessionBinding(mcpSessionId, req, res)) return;
+
         logger.info('Terminating session via DELETE request', { sessionId: mcpSessionId });
         try {
           await this.removeSession(mcpSessionId, 'manual_termination');
@@ -1463,7 +1716,7 @@ export class SingleSessionHTTPServer {
         });
       }
       
-      if (!this.authenticateRequest(req, res)) return;
+      if (!(await this.authenticateRequest(req, res))) return;
 
       // SECURITY (GHSA-pfm2-2mhg-8wpx): redacted summary only, post-auth.
       logger.debug('POST /mcp authenticated', {
@@ -1608,7 +1861,8 @@ export class SingleSessionHTTPServer {
         maxSessions: MAX_SESSIONS,
         sessionTimeout: this.sessionTimeout / 1000 / 60,
         production: isProduction,
-        defaultToken: isDefaultToken
+        defaultToken: isDefaultToken,
+        authMode: this.authMode
       });
       
       // Detect the base URL using our utility
@@ -1621,7 +1875,11 @@ export class SingleSessionHTTPServer {
       console.log(`Health check: ${endpoints.health}`);
       console.log(`MCP endpoint: ${endpoints.mcp}`);
       console.log(`SSE endpoint: ${baseUrl}/sse (legacy clients)`);
-      
+      if (this.authMode === 'oauth' && this.verifier) {
+        console.log(`Authentication: OAuth 2.1 (issuer ${this.oauthSettings?.issuer})`);
+        console.log(`Resource metadata: ${this.verifier.protectedResourceMetadataUrl}`);
+      }
+
       if (isProduction) {
         console.log('🔒 Running in PRODUCTION mode - enhanced security enabled');
       } else {
@@ -1695,6 +1953,16 @@ export class SingleSessionHTTPServer {
           resolve();
         });
       });
+    }
+
+    // Release the OAuth verifier (JWKS refresh timers, HTTP client)
+    if (this.verifier) {
+      try {
+        await this.verifier.close();
+      } catch (error) {
+        logger.warn('Error closing OAuth verifier:', error);
+      }
+      this.verifier = null;
     }
 
     // Ship queued telemetry before the process exits. This server closes each

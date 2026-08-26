@@ -12,20 +12,38 @@ export type AuthFailureReason = 'no_auth_header' | 'invalid_auth_format' | 'inva
  *
  * @see https://datatracker.ietf.org/doc/html/rfc6750#section-3
  */
+export interface BearerChallengeOptions {
+  /**
+   * RFC 9728 §5.1: absolute URL of the Protected Resource Metadata document.
+   * Appended as `resource_metadata="..."` so OAuth-capable clients can
+   * discover the authorization server. Only set in AUTH_MODE=oauth.
+   */
+  resourceMetadata?: string;
+}
+
 export function buildBearerChallenge(
   reason: AuthFailureReason,
-  realm: string = 'n8n-mcp'
+  realm: string = 'n8n-mcp',
+  options: BearerChallengeOptions = {}
 ): string {
   // realm is a quoted-string per RFC 7235 §2.2; escape backslash and double-quote.
-  const escapedRealm = realm.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  const escapedRealm = quote(realm);
+  const suffix = options.resourceMetadata ? `, resource_metadata="${quote(options.resourceMetadata)}"` : '';
   if (reason === 'no_auth_header') {
-    return `Bearer realm="${escapedRealm}"`;
+    return `Bearer realm="${escapedRealm}"${suffix}`;
   }
   if (reason === 'invalid_auth_format') {
-    return `Bearer realm="${escapedRealm}", error="invalid_request", error_description="Bearer token required"`;
+    return `Bearer realm="${escapedRealm}", error="invalid_request", error_description="Bearer token required"${suffix}`;
   }
-  return `Bearer realm="${escapedRealm}", error="invalid_token", error_description="Invalid bearer token"`;
+  return `Bearer realm="${escapedRealm}", error="invalid_token", error_description="Invalid bearer token"${suffix}`;
 }
+
+/** Escape a value for use inside an RFC 7235 quoted-string challenge parameter. */
+export function quoteChallengeParam(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+const quote = quoteChallengeParam;
 
 export class AuthManager {
   private validTokens: Set<string>;
