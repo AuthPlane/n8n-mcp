@@ -59,3 +59,43 @@ describe('@modelcontextprotocol/sdk pin consistency', () => {
     expect(match![1]).toBe(declaredVersion);
   });
 });
+
+/**
+ * The same guard for the AuthPlane packages used by AUTH_MODE=oauth. They are
+ * runtime dependencies of the Docker image, so package.runtime.json must carry
+ * the same exact versions or an image built from it resolves something the
+ * build was never tested against.
+ */
+describe('@authplane/* pin consistency', () => {
+  const pkg = JSON.parse(read('package.json'));
+  const runtime = JSON.parse(read('package.runtime.json'));
+
+  for (const name of ['@authplane/mcp', '@authplane/sdk']) {
+    it(`${name} is pinned exactly and matches in package.runtime.json`, () => {
+      const declared: string = pkg.dependencies[name];
+      expect(declared, `${name} missing from package.json dependencies`).toBeTruthy();
+      expect(declared).toMatch(/^\d+\.\d+\.\d+$/);
+      expect(runtime.dependencies[name]).toBe(declared);
+    });
+  }
+
+  it('the Dockerfile builder stage installs both packages at the same version', () => {
+    // The builder stage installs a hand-curated list rather than package.json,
+    // so a dependency added to package.json alone compiles locally and fails
+    // inside the image. src/auth/authplane.ts imports @authplane/sdk/core
+    // through a tsconfig `paths` alias into node_modules, which resolves only
+    // if the package is actually installed in that stage.
+    const dockerfile = read('Dockerfile');
+    for (const name of ['@authplane/mcp', '@authplane/sdk']) {
+      const match = dockerfile.match(new RegExp(`${name}@(\\d+\\.\\d+\\.\\d+)`));
+      expect(match, `${name} is not installed in the Dockerfile builder stage`).toBeTruthy();
+      expect(match![1]).toBe(pkg.dependencies[name]);
+    }
+  });
+
+  it('both AuthPlane packages are on the same version', () => {
+    // They are published from one repository and share internal types; a split
+    // version is a mistake, not a supported combination.
+    expect(pkg.dependencies['@authplane/mcp']).toBe(pkg.dependencies['@authplane/sdk']);
+  });
+});
