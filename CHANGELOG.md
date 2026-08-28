@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`AUTH_MODE=oauth`: HTTP mode as an OAuth 2.1 resource server.** The shared `AUTH_TOKEN` can be replaced by access tokens issued by an AuthPlane authorization server and verified locally with `@authplane/sdk` (signature against the issuer's JWKS, issuer, audience pinned to the configured resource URI, expiry, algorithm allowlist). The server publishes RFC 9728 Protected Resource Metadata at `/.well-known/oauth-protected-resource/mcp` (and the root well-known path) and extends the existing `WWW-Authenticate` challenge with `resource_metadata`, so MCP clients that implement the authorization specification — Claude Code, Claude Desktop, Claude.ai remote servers, MCP Inspector — discover the authorization server from a bare 401 and run the consent flow without a token in their configuration. The 401 body, the rate limiter, CORS handling, the multi-tenant headers and the SSRF gate are unchanged; the access token is never used as an n8n API key. Per-tool scopes (`n8n:docs`, `n8n:workflows:read`, `n8n:workflows:write`, `n8n:executions`, `n8n:credentials`, with read/write split on the multiplexed tools) are enforced in the tool handler after `DISABLED_TOOLS`, and a denial is a tool error rather than an HTTP status so the client's request completes. Optional DPoP sender-constrained tokens (`MCP_AUTH_DPOP=optional|required`, proof URL anchored to the configured resource origin rather than `Host`), introspection-based revocation that fails closed (`MCP_AUTH_REVOCATION_CHECK`), binding of each MCP session to the subject that opened it (`MCP_AUTH_BIND_SESSION`), and an audit trail of authentications, denials and tool authorizations keyed by subject and token id (`MCP_AUTH_AUDIT`, `MCP_AUTH_AUDIT_FILE`). `AUTH_MODE=token` remains the default and is behaviourally unchanged; any other value refuses to start. All AuthPlane-specific code is in `src/auth/authplane.ts` behind a `TokenVerifier` interface and is loaded only in `oauth` mode. Documented in `docs/OAUTH_AUTHENTICATION.md`; threat model updated.
+
 ## [2.73.0] - 2026-08-19
 
 ### Changed

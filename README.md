@@ -76,6 +76,10 @@ If your n8n instance sits behind Cloudflare Access (Zero Trust), provide your se
 
 When set, these are sent as `CF-Access-Client-Id` / `CF-Access-Client-Secret` headers on n8n API requests, version/health probes, and webhook executions. The token is confined to the `N8N_API_URL` origin — webhook calls to a different host (e.g. a split `WEBHOOK_URL` origin) do not receive it, to avoid leaking the token.
 
+### OAuth 2.1 for HTTP deployments
+
+HTTP mode can authenticate clients with OAuth 2.1 access tokens from an [AuthPlane](https://authplane.com) authorization server instead of a shared `AUTH_TOKEN` (`AUTH_MODE=oauth`). Clients such as Claude Code, Claude Desktop and MCP Inspector discover the authorization server and run the consent flow themselves; each request is attributed to a subject, tools are gated by scope, and an audit trail records who called what. See [OAUTH_AUTHENTICATION.md](./docs/OAUTH_AUTHENTICATION.md).
+
 ## Connect your IDE
 
 n8n-MCP works with multiple AI-powered IDEs and tools:

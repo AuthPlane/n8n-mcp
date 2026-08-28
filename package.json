@@ -42,6 +42,9 @@
     "test:ci": "vitest run --coverage --coverage.thresholds.lines=0 --coverage.thresholds.functions=0 --coverage.thresholds.branches=0 --coverage.thresholds.statements=0 --reporter=default --reporter=junit",
     "test:watch": "vitest watch",
     "test:unit": "vitest run tests/unit",
+    "test:auth": "vitest run tests/unit/auth tests/unit/http-server/oauth-mode.test.ts tests/unit/mcp/tool-scope-enforcement.test.ts",
+    "test:auth:live": "vitest run --config vitest.config.integration.ts tests/integration/auth",
+    "test:auth:e2e": "vitest run tests/e2e/auth",
     "test:cjs-runtime": "node scripts/smoke-cjs-runtime.js",
     "test:integration": "vitest run --config vitest.config.integration.ts",
     "test:integration:n8n": "vitest run tests/integration/n8n-api",
@@ -160,6 +163,8 @@
     "vitest": "^3.2.6"
   },
   "dependencies": {
+    "@authplane/mcp": "0.3.0",
+    "@authplane/sdk": "0.3.0",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@n8n/n8n-nodes-langchain": "2.35.3",
     "@supabase/supabase-js": "^2.57.4",

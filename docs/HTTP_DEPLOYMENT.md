@@ -142,7 +142,8 @@ Skip HTTP entirely and use stdio mode directly:
 | Variable | Description | Example |
 |----------|-------------|------|
 | `MCP_MODE` | Must be set to `http` | `http` |
-| `AUTH_TOKEN` or `AUTH_TOKEN_FILE` | Authentication method | See security section |
+| `AUTH_TOKEN` or `AUTH_TOKEN_FILE` | Authentication method (`AUTH_MODE=token`, the default) | See security section |
+| `AUTH_MODE` | `token` (default) or `oauth` — OAuth 2.1 resource server, see [OAUTH_AUTHENTICATION.md](./OAUTH_AUTHENTICATION.md) | `oauth` |
 
 ### Optional Settings
 
@@ -300,6 +301,19 @@ All requests require Bearer token authentication:
 curl -H "Authorization: Bearer $AUTH_TOKEN" \
      https://your-server.com/health
 ```
+
+### OAuth 2.1 (AuthPlane)
+
+Instead of a shared `AUTH_TOKEN`, the server can verify OAuth 2.1 access tokens issued by an [AuthPlane](https://authplane.com) authorization server. Clients discover the authorization server from the `WWW-Authenticate` challenge and the `/.well-known/oauth-protected-resource` document and run the consent flow themselves, so no token is copied into client configuration. Each request is attributed to a subject, tools are gated by scope, and an audit trail records who called what.
+
+```bash
+MCP_MODE=http AUTH_MODE=oauth \
+AUTHPLANE_ISSUER=https://auth.example.com \
+BASE_URL=https://your-server.com \
+npm run start:http
+```
+
+Register `https://your-server.com/mcp` as a resource at the authorization server first. Clients that implement MCP authorization — Claude Code (`claude mcp add --transport http n8n https://your-server.com/mcp`), Claude Desktop and Claude.ai remote servers, MCP Inspector — then connect without `mcp-remote --header`. The full reference, including scopes, DPoP, revocation and session binding, is in [OAUTH_AUTHENTICATION.md](./OAUTH_AUTHENTICATION.md).
 
 ### SSL/HTTPS (Strongly Recommended)
 

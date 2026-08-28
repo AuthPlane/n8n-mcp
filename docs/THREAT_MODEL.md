@@ -45,6 +45,7 @@ The project has three security objectives, in priority order:
 
 - **stdio** — single process launched by the AI client, communicates over stdin/stdout. No network surface.
 - **HTTP single-session** — Express server with a single shared `AUTH_TOKEN`. Session state is in-memory.
+- **HTTP with OAuth 2.1** — Enabled by `AUTH_MODE=oauth`. The shared `AUTH_TOKEN` is replaced by access tokens issued by an external AuthPlane authorization server and verified locally (signature, issuer, audience, expiry; optionally DPoP binding and introspection). Each request carries a subject, client id and scopes; tools are gated by scope; sessions are bound to the subject that opened them. Composes with multi-tenant mode: the access token identifies the caller, the tenant headers still carry the n8n credentials.
 - **Multi-tenant HTTP** — Enabled by `ENABLE_MULTI_TENANT=true`. Each request carries the tenant's n8n URL and API key in headers (`x-n8n-url`, `x-n8n-key`, `x-instance-id`, `x-session-id`).
 - **Docker image** — `ghcr.io/czlonkowski/n8n-mcp`, runs as a non-root user with the randomized UID/GID created at build time.
 
@@ -52,8 +53,9 @@ The project has three security objectives, in priority order:
 
 1. **Process boundary** (stdio) — the AI client and the server share a trust level; anything launching the binary can read `N8N_API_KEY` from the environment.
 2. **Network boundary** (HTTP) — the `AUTH_TOKEN` gate is the sole authenticator; everything behind it is in the server's trust zone.
-3. **Per-session boundary** (multi-tenant) — the `x-instance-id`/`x-session-id` headers scope session state and the n8n credentials used by that request's tool calls.
-4. **Outbound boundary** — calls to the configured n8n REST API and to `api.n8n.io` leave the server's process and are trusted to the extent their TLS endpoints are.
+3. **OAuth gate** (`AUTH_MODE=oauth`) — replaces boundary 2. The authenticator is a token verifier (`src/auth/authplane.ts`) trusting the configured issuer's signing keys; behind it, requests carry an identity and authorization is decided per tool call by scope (`src/auth/scopes.ts`, applied in `src/mcp/server.ts`). The authorization server is a new trusted party: whoever controls it controls who can call the server. Its metadata, keys and (optionally) introspection answers are fetched over the outbound boundary below.
+4. **Per-session boundary** (multi-tenant) — the `x-instance-id`/`x-session-id` headers scope session state and the n8n credentials used by that request's tool calls. In `oauth` mode the session is additionally bound to the token subject that created it (`src/auth/session-binding.ts`).
+5. **Outbound boundary** — calls to the configured n8n REST API, to `api.n8n.io` and, in `oauth` mode, to the authorization server leave the server's process and are trusted to the extent their TLS endpoints are.
 
 ### 3.4 Data-flow diagram
 
@@ -109,6 +111,9 @@ Each subsection pairs a category of threat with the concrete mitigation that cur
 ### 5.1 Spoofing
 
 - **Stolen `AUTH_TOKEN` used to impersonate a legitimate HTTP client.** Mitigation: constant-time comparison via `crypto.timingSafeEqual` in `AuthManager.timingSafeCompare` (`src/utils/auth.ts`), IP-based auth-failure rate limit in `src/http-server-single-session.ts`, deployment guidance in `SECURITY_HARDENING.md` recommending `openssl rand -base64 32` and quarterly rotation.
+- **Stolen access token in `AUTH_MODE=oauth`.** Mitigation: tokens are short-lived and verified on every request (signature, issuer, audience, expiry, algorithm allowlist in `src/auth/authplane.ts`); `MCP_AUTH_DPOP=optional|required` binds a token to the client's key so the token alone is not enough (proof checked for method, URL built from the configured resource origin rather than `Host`, freshness, replay); `MCP_AUTH_REVOCATION_CHECK` makes revocation immediate and fails closed when the authorization server is unreachable; the auth-failure rate limit applies to OAuth 401s as well.
+- **Forged or mis-issued token (wrong audience, tampered claims, `alg:none`, HMAC confusion).** Mitigation: audience must equal the configured resource URI, which is never derived from request headers; `none` and `HS*` are refused at configuration time; the verifier is the SDK's, exercised by the live suite in `tests/integration/auth/`.
+- **Session hijack with a leaked `Mcp-Session-Id` in `AUTH_MODE=oauth`.** Mitigation: a session is bound to the token subject that created it; a valid token of another subject is refused with 401 and an audit record (`src/auth/session-binding.ts`). Enforced on every route that reaches an existing session — sending messages (`POST /mcp`, `POST /messages`), reading its server-to-client stream (`GET /mcp`) and terminating it (`DELETE /mcp`).
 - **Tenant header spoofing in multi-tenant mode.** Mitigation: per-session isolation with null-prototype maps (`src/http-server-single-session.ts` `transports`, `servers`, `sessionMetadata`, `sessionContexts`) and per-request credential binding — no per-tenant key is persisted beyond the session TTL.
 - **Impersonation of a trusted MCP client in stdio mode.** Not defended — relies on the process/filesystem trust boundary. This matches the stdio transport's threat model (the caller that launches the server is already trusted).
 
@@ -120,7 +125,8 @@ Each subsection pairs a category of threat with the concrete mitigation that cur
 
 ### 5.3 Repudiation
 
-- **Denial of having performed a privileged action (HTTP mode).** Mitigation: request and tool-call logging via `src/utils/logger.ts`; HTTP access logs include the session identifier and the tool name so operators can attribute actions.
+- **Denial of having performed a privileged action (HTTP mode).** Mitigation: request and tool-call logging via `src/utils/logger.ts`; HTTP access logs include the session identifier and the tool name so operators can attribute actions. With a shared `AUTH_TOKEN`, attribution stops at "someone with the token".
+- **Attribution to a person or agent (`AUTH_MODE=oauth`).** Mitigation: every authentication, session binding, tool authorization and denial is written as a structured audit record carrying the token subject, client id and token id (`src/auth/audit.ts`, optionally to `MCP_AUTH_AUDIT_FILE` as JSON lines). Records never contain the token itself.
 - **stdio mode has no external audit trail by design** — the transport is local to the caller, who already owns the process. Auditing is delegated to the AI client.
 
 ### 5.4 Information disclosure
@@ -157,6 +163,7 @@ These threats target the project itself rather than any one deployment.
 | Asset | Primary control |
 |-------|-----------------|
 | `AUTH_TOKEN` | Constant-time comparison, auth-endpoint rate limit, deployment guide mandates rotation. |
+| OAuth access tokens (`AUTH_MODE=oauth`) | Per-request verification against the issuer's keys, audience pinned to the configured resource, optional DPoP binding and introspection (fail closed), per-tool scopes, session binding, audit trail. |
 | `N8N_API_KEY` (and per-tenant equivalents) | Never persisted to disk; scoped to the request/session; sanitized out of logs and error responses. |
 | Multi-tenant isolation | Per-session state, null-prototype maps, header-derived credentials, session TTL and cap. |
 | Supply chain (npm + ghcr) | Locked dependencies, CI-gated releases, signed tags, non-root container user. |
@@ -166,7 +173,7 @@ These threats target the project itself rather than any one deployment.
 This threat model is re-reviewed when any of the following happens:
 
 - A new MCP tool is added that mutates state on the downstream n8n.
-- A new deployment mode or transport is added (e.g., OAuth, WebSocket, a hosted variant).
+- A new deployment mode or transport is added (e.g., WebSocket, a hosted variant). The OAuth 2.1 mode was reviewed when it was added; see §3.2, §3.3, §5.1 and §5.3.
 - A major version is cut.
 - A new class of credential enters the system.
 - Otherwise, at least once per calendar year.

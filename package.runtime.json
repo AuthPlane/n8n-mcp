@@ -4,6 +4,8 @@
   "description": "n8n MCP Server Runtime Dependencies Only",
   "private": true,
   "dependencies": {
+    "@authplane/mcp": "0.3.0",
+    "@authplane/sdk": "0.3.0",
     "@modelcontextprotocol/sdk": "1.30.0",
     "@supabase/supabase-js": "^2.57.4",
     "express": "^5.1.0",
